@@ -164,7 +164,8 @@ enum Transparent {
 
     /// Reload just the ruleset (e.g. after editing exclusions), without
     /// touching the boot daemon. Assumes transparent mode is already on.
-    static func reloadRules(ruleset: String) -> Bool {
+    static func reloadRules(ruleset: String,
+                            reason: String = "MacDPI needs your password to update the excluded sites.") -> Bool {
         guard (try? ruleset.write(toFile: stagedRuleset, atomically: true,
                                   encoding: .utf8)) != nil else { return false }
         guard pfParses(stagedRuleset) else { return false }
@@ -173,8 +174,29 @@ enum Transparent {
             "chown root:wheel \(rulesetPath)",
             "/sbin/pfctl -f \(rulesetPath)",
         ].joined(separator: " && ")
-        return runPrivileged(command,
-            reason: "MacDPI needs your password to update the excluded sites.")
+        return runPrivileged(command, reason: reason)
+    }
+
+    /// The rules in a ruleset, ignoring comments and the bypass table. The
+    /// table holds resolved addresses of excluded hostnames, which change on
+    /// their own; only a change to the rules themselves means "out of date".
+    static func rulesSignature(_ text: String) -> String {
+        var out: [String] = []
+        var inTable = false
+        for raw in text.split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if inTable {
+                if line.contains("}") { inTable = false }
+                continue
+            }
+            if line.hasPrefix("table <macdpi_bypass>") {
+                inTable = !line.contains("}")
+                continue
+            }
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            out.append(line)
+        }
+        return out.joined(separator: "\n")
     }
 
     /// Remove our rules and the boot daemon, restoring Apple's default pf.

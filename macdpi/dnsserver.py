@@ -22,26 +22,58 @@ import ipaddress
 import socket
 import struct
 import subprocess
+import time
 
 DOH_BUDGET = 3.0          # seconds to wait for DoH before falling back
 PLAIN_TIMEOUT = 2.0       # per upstream, for the plain fallback
-MAX_UDP = 1232            # larger answers are truncated so the client retries on TCP
+MAX_UDP = 1232            # ceiling for UDP answers; larger are truncated (TC) so the
+                          # client retries on TCP
+PLAIN_UDP = 512           # a client that sent no EDNS0 OPT record accepts only this
+LOCAL_TTL = 30.0          # seconds an "is this address ours?" verdict is kept
 LAST_RESORT = ("1.1.1.1", "8.8.8.8")
 
 
+_local_cache = {}
+
+
 def _is_local(addr: str) -> bool:
+    """True only for a query sent from this Mac.
+
+    Loopback is local by definition. Anything else is local exactly when it is
+    one of this Mac's own interface addresses - which is tested directly, by
+    asking the kernel to bind a socket to it. That needs no hostname lookup
+    (which on macOS goes through mDNS, can fail, and misses interfaces) and is
+    always current, so an address that just came up is recognised and one that
+    just went away is not. Verdicts are cached briefly to keep this cheap.
+    """
     try:
         ip = ipaddress.ip_address(addr.split("%")[0])
     except ValueError:
         return False
+    if getattr(ip, "ipv4_mapped", None):
+        ip = ip.ipv4_mapped
     if ip.is_loopback:
         return True
-    # A reply from a wildcard socket to this Mac's own address.
+    if ip.is_unspecified or ip.is_multicast:
+        return False
+    key = str(ip)
+    now = time.monotonic()
+    hit = _local_cache.get(key)
+    if hit is not None and hit[1] > now:
+        return hit[0]
+    family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_DGRAM)
     try:
-        own = {i[4][0] for i in socket.getaddrinfo(socket.gethostname(), None)}
+        sock.bind((key, 0))
+        ours = True
     except OSError:
-        own = set()
-    return str(ip) in own
+        ours = False
+    finally:
+        sock.close()
+    if len(_local_cache) > 256:
+        _local_cache.clear()
+    _local_cache[key] = (ours, now + LOCAL_TTL)
+    return ours
 
 
 def parse_question(query: bytes):
@@ -71,16 +103,67 @@ def _servfail(query: bytes) -> bytes:
     return query[:2] + struct.pack(">H", flags) + query[4:6] + b"\x00\x00\x00\x00\x00\x00" + query[12:]
 
 
+def _skip_name(buf: bytes, pos: int) -> int:
+    """Position just past the (possibly compressed) name starting at `pos`."""
+    while pos < len(buf):
+        n = buf[pos]
+        if n == 0:
+            return pos + 1
+        if n & 0xC0 == 0xC0:
+            return pos + 2                  # a pointer ends the name
+        pos += 1 + n
+    raise ValueError("name runs past the message")
+
+
+def _skip_question(buf: bytes, pos: int) -> int:
+    return _skip_name(buf, pos) + 4         # QTYPE, QCLASS
+
+
+def _skip_rr(buf: bytes, pos: int) -> int:
+    pos = _skip_name(buf, pos)
+    if pos + 10 > len(buf):
+        raise ValueError("record header runs past the message")
+    rdlen = struct.unpack(">H", buf[pos + 8:pos + 10])[0]
+    return pos + 10 + rdlen
+
+
+def udp_limit(query: bytes) -> int:
+    """The largest UDP answer this query's sender will accept.
+
+    512 bytes unless it sent an EDNS0 OPT record, whose CLASS field is its
+    receive buffer size - then that, floored at 512 and capped at MAX_UDP.
+    """
+    try:
+        qd, an, ns, ar = struct.unpack(">HHHH", query[4:12])
+        pos = 12
+        for _ in range(qd):
+            pos = _skip_question(query, pos)
+        for _ in range(an + ns):
+            pos = _skip_rr(query, pos)
+        for _ in range(ar):
+            name_end = _skip_name(query, pos)
+            rtype, rclass = struct.unpack(">HH", query[name_end:name_end + 4])
+            if rtype == 41:                 # OPT
+                return max(PLAIN_UDP, min(rclass, MAX_UDP))
+            pos = _skip_rr(query, pos)
+    except (ValueError, struct.error, IndexError):
+        pass
+    return PLAIN_UDP
+
+
 def _truncate(reply: bytes) -> bytes:
     """Header + question only, TC set: tells the client to retry over TCP."""
     if len(reply) < 12:
         return reply
     qd = struct.unpack(">H", reply[4:6])[0]
     pos = 12
-    for _ in range(qd):
-        while pos < len(reply) and reply[pos] != 0:
-            pos += 1 + reply[pos] if not reply[pos] & 0xC0 else 2
-        pos += 5
+    try:
+        for _ in range(qd):
+            pos = _skip_question(reply, pos)
+    except ValueError:
+        return reply[:2] + struct.pack(">H", struct.unpack(">H", reply[2:4])[0] | 0x0200) \
+            + b"\x00" * 8                     # header only, no question
+    pos = min(pos, len(reply))
     flags = struct.unpack(">H", reply[2:4])[0] | 0x0200
     return reply[:2] + struct.pack(">H", flags) + reply[4:6] + b"\x00" * 6 + reply[12:pos]
 
@@ -161,6 +244,16 @@ class DnsServer:
             self._udp.close()
         if self._tcp:
             self._tcp.close()
+            try:
+                # Bounded: since Python 3.12 this also waits for open client
+                # connections, which may sit in their idle timeout.
+                await asyncio.wait_for(self._tcp.wait_closed(), 2.0)
+            except (asyncio.TimeoutError, OSError):
+                pass
+
+    def network_changed(self):
+        """The Mac moved networks: the old network's resolvers are stale."""
+        self._upstreams = []
 
     async def answer(self, query: bytes) -> bytes:
         """Resolve one wire-format query."""
@@ -222,7 +315,7 @@ class _UdpProtocol(asyncio.DatagramProtocol):
     async def _reply(self, data, addr):
         try:
             reply = await self.server.answer(data)
-            if len(reply) > MAX_UDP:
+            if len(reply) > udp_limit(data):
                 reply = _truncate(reply)
             if reply:
                 self.transport.sendto(reply, addr)

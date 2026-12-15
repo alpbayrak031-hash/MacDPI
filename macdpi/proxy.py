@@ -33,6 +33,9 @@ SELFTEST_SNI = "macdpi-selftest.invalid"
 # up, never finished the handshake: a TLS 1.3 alert is ~30 bytes on the wire
 # and a TLS 1.2 one 7, while the smallest genuine second flight is ~60.
 ABORT_BYTES = 48
+# A strategy verified less than this long ago needs two client aborts in a row,
+# not one, before it is re-checked (see _note_handshake_outcome).
+ABORT_FRESH = 20.0
 # How many of the client's chunks after the first are checked for a second
 # ClientHello. It can only come before any application data, so it is always
 # among the very first.
@@ -77,6 +80,14 @@ class Proxy:
         # Strong references to fire-and-forget tasks, which the event loop
         # itself holds only weakly.
         self._background = set()
+        # Bumped whenever what a selection learned stops being trustworthy - the
+        # network changed, or the strategy mode was switched. A selection that
+        # started under an older epoch still answers its waiting callers, but
+        # does not write its verdict into the caches for the new situation.
+        self._epoch = 0
+        # Recent client handshake aborts on a freshly verified strategy:
+        # host -> (count, monotonic time of the first).
+        self._aborts = {}
 
     # --- dispatch ----------------------------------------------------------
 
@@ -98,6 +109,22 @@ class Proxy:
             self.log.debug(f"client {peer} error: {exc!r}")
         finally:
             _close(writer)
+
+    async def _deliver(self, reader, writer, up, pending, **relay_args):
+        """Write the server's first bytes to the client, then relay.
+
+        `up` is owned here until _relay takes it over: if the client has gone
+        by the time `pending` is written (or this task is cancelled), the
+        upstream socket is closed instead of leaking.
+        """
+        try:
+            if pending:
+                writer.write(pending)
+                await writer.drain()
+        except BaseException:
+            up.close()
+            raise
+        await self._relay(reader, writer, up, **relay_args)
 
     # --- HTTP proxy --------------------------------------------------------
 
@@ -150,10 +177,7 @@ class Proxy:
 
         if self.ctx.verbose:
             self.log.info(f"http {host}:{port} via {name}")
-        if pending:
-            writer.write(pending)
-            await writer.drain()
-        await self._relay(reader, writer, up)
+        await self._deliver(reader, writer, up, pending)
 
     # --- SOCKS5 ------------------------------------------------------------
 
@@ -209,12 +233,9 @@ class Proxy:
 
         if self.ctx.verbose:
             self.log.info(f"tunnel {host}:{port} via {name}")
-        if pending:
-            writer.write(pending)
-            await writer.drain()
-        await self._relay(reader, writer, up, host=host,
-                          strategy=name if looks_tls else None,
-                          received=len(pending))
+        await self._deliver(reader, writer, up, pending, host=host,
+                            strategy=name if looks_tls else None,
+                            received=len(pending))
 
     # --- transparent interception -----------------------------------------
 
@@ -261,11 +282,8 @@ class Proxy:
 
             if self.ctx.verbose:
                 self.log.info(f"transparent {host}:{upstream_port} via {name}")
-            if pending:
-                writer.write(pending)
-                await writer.drain()
-            await self._relay(reader, writer, up, host=host, strategy=strategy,
-                              received=len(pending))
+            await self._deliver(reader, writer, up, pending, host=host,
+                                strategy=strategy, received=len(pending))
         except (asyncio.TimeoutError, ConnectionResetError, BrokenPipeError):
             pass
         except Exception as exc:                              # noqa: BLE001
@@ -300,7 +318,13 @@ class Proxy:
                 return
 
             self.stats["connections"] += 1
-            ips, port = await self.resolver.resolve_service(hs.host, hs.port)
+            if hs.port == mcproto.DEFAULT_PORT:
+                # Possibly the name as the player typed it: honour SRV.
+                ips, port = await self.resolver.resolve_service(hs.host, hs.port)
+            else:
+                # An explicit port (or one the client already got from SRV) is
+                # final - looking SRV up again could send it somewhere else.
+                ips, port = await self.resolver.resolve(hs.host), hs.port
             if not ips:
                 self.stats["failed"] += 1
                 self.log.warn(f"{hs.host}:{hs.port} unreachable: no address")
@@ -317,8 +341,8 @@ class Proxy:
             if self.ctx.verbose:
                 self.log.info(f"minecraft {hs.host}:{port} "
                               f"(state {hs.next_state}) via mc-split")
-            await self._relay(reader, writer, up)
-            up = None                               # _relay owns it now
+            relay_up, up = up, None                 # _relay owns it from here
+            await self._relay(reader, writer, relay_up)
         except (asyncio.TimeoutError, ConnectionResetError, BrokenPipeError):
             pass
         except Exception as exc:                              # noqa: BLE001
@@ -425,6 +449,11 @@ class Proxy:
                 up.close()
                 self.log.debug(f"{host}: {name} failed ({exc!r})")
                 continue
+            except BaseException:
+                # Anything else (an unknown strategy name, a cancelled client)
+                # ends this attempt - but not with the socket still open.
+                up.close()
+                raise
 
         raise last or ConnectionError(f"all strategies failed for {host}")
 
@@ -468,22 +497,33 @@ class Proxy:
 
         if pick is None and self._unreachable.get(host, 0) > time.time():
             raise ConnectionError(f"{host} is blocked on every strategy")
+        if pick is not None and pick not in self.ctx.ladder:
+            # The mode was switched while this selection ran.
+            pick = None
         return pick
 
     def _selection_task(self, host, port, cached=None):
-        """The in-flight selection for `host`, started if there is none."""
-        task = self._selecting.get(host)
-        if task is None:
-            task = asyncio.ensure_future(
-                self._run_selection(host, port, cached))
-            self._selecting[host] = task
+        """The in-flight selection for `host`, started if there is none.
 
-            def _done(t, host=host):
+        A selection started before the network changed or the mode was switched
+        is not reused: its probes describe a situation that no longer holds.
+        """
+        entry = self._selecting.get(host)
+        if entry is not None and entry[1] == self._epoch:
+            return entry[0]
+        epoch = self._epoch
+        task = asyncio.ensure_future(
+            self._run_selection(host, port, cached, epoch))
+        self._selecting[host] = (task, epoch)
+
+        def _done(t, host=host):
+            current = self._selecting.get(host)
+            if current is not None and current[0] is t:
                 self._selecting.pop(host, None)
-                if not t.cancelled() and t.exception() is not None:
-                    self.log.debug(f"selection for {host} failed: "
-                                   f"{t.exception()!r}")
-            task.add_done_callback(_done)
+            if not t.cancelled() and t.exception() is not None:
+                self.log.debug(f"selection for {host} failed: "
+                               f"{t.exception()!r}")
+        task.add_done_callback(_done)
         return task
 
     async def _select_strategy(self, host, port, cached=None):
@@ -492,12 +532,20 @@ class Proxy:
         # other connection to this host is waiting on.
         return await asyncio.shield(self._selection_task(host, port, cached))
 
-    async def _run_selection(self, host, port, cached=None):
+    async def _run_selection(self, host, port, cached=None, epoch=None):
+        if epoch is None:
+            epoch = self._epoch
+
+        def current():
+            return epoch == self._epoch
+
         if cached is not None:
             if await self._probe_strategy(host, port, cached) == "valid":
-                self._verified_at[host] = time.monotonic()
+                if current():
+                    self._verified_at[host] = time.monotonic()
                 return cached
-            self._forget(host)
+            if current():
+                self._forget(host)
             self.log.info(f"{host}: {cached} no longer reaches the real "
                           "server; re-selecting")
 
@@ -562,6 +610,11 @@ class Proxy:
             if stop:
                 await asyncio.gather(*stop, return_exceptions=True)
 
+        if not current():
+            # The network or the mode changed while this ran: answer the
+            # callers already waiting, but cache nothing from it.
+            return winner
+
         if winner is not None:
             self._remember(host, winner)
             self._verified_at[host] = time.monotonic()
@@ -572,7 +625,7 @@ class Proxy:
                 self.log.info(f"auto-selected {winner} for {host} (cert verified)")
             if late:
                 job = asyncio.ensure_future(
-                    self._upgrade(host, winner, late, ladder))
+                    self._upgrade(host, winner, late, ladder, epoch))
                 self._background.add(job)
                 job.add_done_callback(self._background.discard)
             return winner
@@ -593,7 +646,7 @@ class Proxy:
                        "falling back to passive relay")
         return None
 
-    async def _upgrade(self, host, winner, late, ladder):
+    async def _upgrade(self, host, winner, late, ladder, epoch=None):
         """Let slower, higher-ranked probes finish, and prefer one if it works.
 
         The client was not kept waiting for these, so it is already using
@@ -606,8 +659,10 @@ class Proxy:
                  if status == "valid"}
         for name in ladder:
             if name in valid:
-                # Only if nothing has replaced or dropped the pick meanwhile.
-                if self.learned.get(host) == winner:
+                # Only if nothing has replaced or dropped the pick meanwhile,
+                # and the network and mode are still the ones probed.
+                if (self.learned.get(host) == winner
+                        and (epoch is None or epoch == self._epoch)):
                     self._remember(host, name)
                     self._verified_at[host] = time.monotonic()
                     self.save_state()
@@ -686,6 +741,7 @@ class Proxy:
             self._dirty = True
         self._verified_at.pop(host, None)
         self._select_failed.pop(host, None)
+        self._aborts.pop(host, None)
 
     def forget_verification(self):
         """Treat every cached strategy as unverified again.
@@ -694,7 +750,19 @@ class Proxy:
         last network may reach an interceptor on this one, so each host gets
         re-checked (one probe) the next time it is used.
         """
+        self._epoch += 1
         self._verified_at.clear()
+        self._select_failed.clear()
+        self._unreachable.clear()
+        self._aborts.clear()
+
+    def mode_changed(self):
+        """The strategy mode was switched (auto <-> a pinned strategy).
+
+        Selections still running were probing the old ladder; their results
+        must not be cached as if they answered the new one.
+        """
+        self._epoch += 1
         self._select_failed.clear()
         self._unreachable.clear()
 
@@ -742,11 +810,28 @@ class Proxy:
         seen = self._verified_at.get(host)
         if seen is None:
             return
-        if (flow["down"] and flow["up"] <= ABORT_BYTES and elapsed < 8.0
-                and time.monotonic() - seen > 20.0):
-            del self._verified_at[host]
-            self.log.debug(f"{host}: client abandoned the handshake; "
-                           "will re-verify the strategy")
+        aborted = flow["down"] and flow["up"] <= ABORT_BYTES and elapsed < 8.0
+        if not aborted:
+            self._aborts.pop(host, None)
+            return
+        now = time.monotonic()
+        if now - seen <= ABORT_FRESH:
+            # Verified moments ago. One abort is weak evidence - browsers
+            # routinely open spare connections and drop them - so a single one
+            # is not acted on. But a strategy that went stale right after its
+            # check would otherwise be trusted until the next periodic
+            # re-check, so a second abort in quick succession counts.
+            count, first = self._aborts.get(host, (0, now))
+            if now - first > ABORT_FRESH:
+                count, first = 0, now
+            count += 1
+            if count < 2:
+                self._aborts[host] = (count, first)
+                return
+        self._verified_at.pop(host, None)
+        self._aborts.pop(host, None)
+        self.log.debug(f"{host}: client abandoned the handshake; "
+                       "will re-verify the strategy")
 
     async def _client_to_server(self, reader, up, flow, host=None,
                                 strategy=None):

@@ -42,9 +42,8 @@ Opening it shows live state and the controls:
   showing how many connections it has carried; changes apply immediately, with
   no restart
 - **Recent Sites** — the last twenty hosts and which technique got each through
-- **Test This Network** — runs the full probe grid and shows the results
-- **Flush DNS Cache**, **Forget Learned Strategies**, **Open Log**,
-  **Restart Engine**
+- **Flush DNS Cache**, **Forget Learned Strategies**, **Restart Engine**
+  (the network test is `./dpictl test`, and the log is `~/.macdpi/macdpi.log`)
 - **Run Diagnostics** — runs every self-check, repairs what it safely can, and
   shows a report (what was wrong, what it fixed, the engine's own health and
   recent events). A line above it says what the app last fixed by itself.

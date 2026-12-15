@@ -89,6 +89,34 @@ async def serve(ctx, log):
             tproxy_servers.append(srv)
             log.info(f"transparent listener on 127.0.0.1:{tport} "
                      f"(redirected :{uport})")
+
+        # pf redirects the Minecraft ports to tproxy_raw_port (see pfgen), so
+        # something must listen there whenever pf is redirecting - otherwise
+        # every game connection is refused outright. The separate route process
+        # (--minecraft-route) serves the java agent on its own port and does not
+        # cover this.
+        if ctx.mc_ports:
+            async def raw_handler(reader, writer):
+                await prox.handle_transparent_raw(reader, writer, None)
+            srv = None
+            for attempt in range(20):
+                try:
+                    srv = await asyncio.start_server(
+                        raw_handler, "127.0.0.1", ctx.tproxy_raw_port,
+                        reuse_address=True, backlog=512)
+                    break
+                except OSError as exc:
+                    if attempt == 19:
+                        log.error("cannot open Minecraft transparent listener on "
+                                  f"{ctx.tproxy_raw_port}: {exc}")
+                    else:
+                        await asyncio.sleep(0.5)
+            tproxy_checks.append(("transparent-minecraft", srv))
+            if srv is not None:
+                tproxy_servers.append(srv)
+                ports = ",".join(str(p) for p in ctx.mc_ports)
+                log.info(f"transparent listener on 127.0.0.1:{ctx.tproxy_raw_port} "
+                         f"(redirected Minecraft :{ports})")
         log.info("transparent mode on: load the pf rules to cover all apps")
 
     # The Minecraft route listener is NOT started here. It runs in its own
@@ -137,7 +165,7 @@ async def serve(ctx, log):
     if ctx.watch_network:
         tasks.append(asyncio.create_task(
             netcheck.monitor(ctx, resolver, log, stop,
-                             on_change=prox.forget_verification)
+                             on_change=_network_changed(prox, dns_server))
         ))
 
     async with server:
@@ -194,6 +222,15 @@ async def _serve_minecraft_route(ctx, log, resolver, prox):
     log.info("Minecraft route listener shutting down")
     for task in tasks:
         task.cancel()
+
+
+def _network_changed(prox, dns_server):
+    """What to reset when the Mac moves networks."""
+    def changed():
+        prox.forget_verification()
+        if dns_server is not None:
+            dns_server.network_changed()
+    return changed
 
 
 def _make_transparent_handler(prox, upstream_port):

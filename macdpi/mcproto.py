@@ -12,6 +12,11 @@ https://minecraft.wiki/w/Java_Edition_protocol for the packet format.
 """
 
 
+# The port a client uses when the player gave none; only then may an SRV record
+# say otherwise.
+DEFAULT_PORT = 25565
+
+
 def _read_varint(data: bytes, pos: int):
     """Return (value, new_pos) for a Minecraft VarInt, or (None, pos) if short.
 

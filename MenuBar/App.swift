@@ -39,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
 
         Doctor.shared.onOfferDNSFix = { [weak self] blocked in self?.offerDNSFix(blocked) }
+        Doctor.shared.onOfferRulesRefresh = { [weak self] ruleset in self?.offerRulesRefresh(ruleset) }
         Doctor.shared.onNeedsAttention = { [weak self] message in self?.doctorNeedsAttention(message) }
         Doctor.shared.start()
 
@@ -347,12 +348,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let health = Doctor.shared.summary
         if !health.isEmpty { addDetail(health) }
         addAction("Run Diagnostics…", #selector(runDiagnostics))
-        addAction("Test This Network…", #selector(runNetworkTest))
         if status != nil {
             addAction("Flush DNS Cache", #selector(flushDNS))
             addAction("Forget Learned Strategies", #selector(forgetLearned))
         }
-        addAction("Open Log", #selector(openLog))
         addAction("Restart Engine", #selector(restartEngine))
 
         menu.addItem(.separator())
@@ -515,6 +514,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         default:
             Doctor.shared.deferDNSOffer()
         }
+    }
+
+    private func offerRulesRefresh(_ ruleset: String) {
+        let box = NSAlert()
+        box.messageText = "Update the Cover All Apps rules?"
+        box.informativeText = """
+        This version of MacDPI has new firewall rules for Cover All Apps - apps \
+        that use QUIC (HTTP/3) are now switched to ordinary TCP so MacDPI covers \
+        them too. Your Mac is still using the old rules. Loading the new ones \
+        needs your password once.
+        """
+        box.addButton(withTitle: "Update")
+        box.addButton(withTitle: "Not Now")
+        guard box.runModal() == .alertFirstButtonReturn else {
+            Doctor.shared.declineRules(ruleset)
+            return
+        }
+        Doctor.shared.userActed()
+        if Transparent.reloadRules(ruleset: ruleset,
+               reason: "MacDPI needs your password to update its Cover All Apps rules.") {
+            Doctor.shared.recordFix("loaded this version's Cover All Apps rules")
+        }
+        refresh()
     }
 
     private func doctorNeedsAttention(_ message: String) {
@@ -759,10 +781,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refresh()
     }
 
-    @objc private func openLog() {
-        NSWorkspace.shared.open(URL(fileURLWithPath: Paths.logPath))
-    }
-
     @objc private func startEngine() {
         Installer.installEngineAgent()
         bringEngineUp()
@@ -806,40 +824,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             Installer.installMenuBarAgent()
         }
-    }
-
-    @objc private func runNetworkTest() {
-        guard let python = Paths.findPython(), Paths.engineIsPresent else {
-            alert("Cannot run the test",
-                  "No usable Python 3 was found on this Mac.")
-            return
-        }
-        let waiting = NSAlert()
-        waiting.messageText = "Testing this network…"
-        waiting.informativeText = "Trying every evasion strategy against a handful "
-            + "of sites. This takes a few seconds."
-        waiting.addButton(withTitle: "Cancel")
-
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: python)
-        task.arguments = Paths.pythonOptions + ["-m", "macdpi", "--test"]
-        task.currentDirectoryURL = URL(fileURLWithPath: Paths.engineDir)
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = Pipe()
-
-        DispatchQueue.global().async {
-            try? task.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            task.waitUntilExit()
-            let output = String(data: data, encoding: .utf8) ?? "(no output)"
-            DispatchQueue.main.async {
-                NSApp.stopModal()
-                self.showText(title: "Network test", body: output)
-            }
-        }
-        waiting.runModal()
-        if task.isRunning { task.terminate() }
     }
 
     @objc private func uninstall() {

@@ -256,6 +256,7 @@ class ControlServer:
             return {"ok": False, "error": f"unknown strategy {mode!r}"}
         self.ctx.mode = mode
         self.ctx.ladder = list(DEFAULT_LADDER) if mode == "auto" else [mode]
+        self.proxy.mode_changed()
         self.log.info(f"strategy changed to {mode}")
         return {"ok": True, "mode": mode, "ladder": self.ctx.ladder}
 

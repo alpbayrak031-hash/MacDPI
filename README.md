@@ -75,8 +75,8 @@ That's the whole install — there's nothing to install alongside it.
   resolver's own certificate, so a blocked resolver doesn't take DNS down.
 - 📊 **Menu-bar dashboard** — live connection counts, data moved, per-strategy
   usage, recent sites, and the current DoH resolver.
-- 🧪 **"Test This Network"** — probes each strategy against real sites and tells
-  you which one this network needs (or that you're facing IP blocking).
+- 🧪 **Network test** — `./dpictl test` probes each strategy against real sites
+  and tells you which one this network needs (or that you're facing IP blocking).
 - 🖥️ **Optional "Cover All Apps"** — a transparent `pf` redirect that routes
   *every* app's web traffic, not just proxy-aware ones. Fail-safe (see below).
 - 🚫 **Exclusion list** — keep specific sites/IPs off the path (banks, work VPNs).

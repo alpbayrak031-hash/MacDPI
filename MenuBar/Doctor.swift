@@ -28,6 +28,8 @@ final class Doctor {
 
     /// Set by the app: plain DNS is being blocked for these names; offer the fix.
     var onOfferDNSFix: (([String]) -> Void)?
+    /// Set by the app: Cover All Apps is on with rules an update has changed.
+    var onOfferRulesRefresh: ((String) -> Void)?
     /// Set by the app: something needs the user (a password, a reinstall).
     var onNeedsAttention: ((String) -> Void)?
 
@@ -39,6 +41,7 @@ final class Doctor {
     private var lastReport: [Finding] = []
     private var attentionShown = Set<String>()
     private var lastDNSProbe = Date.distantPast
+    private var lastRulesCheck = Date.distantPast
     private(set) var recentFixes: [(Date, String)] = []
 
     private static let fixBudget = 3
@@ -92,6 +95,10 @@ final class Doctor {
 
     /// "Don't ask again" for the automatic DNS offer.
     func neverOfferDNSFix() { dnsPolicyNever = true }
+    /// "Not Now" on the rules update: not asked again for these same rules.
+    func declineRules(_ ruleset: String) {
+        defaults.set(Transparent.rulesSignature(ruleset), forKey: "macdpi.rules.declined")
+    }
     func deferDNSOffer() { dnsAskedAt = Date() }
     func recordFix(_ what: String) { note(what) }
 
@@ -115,6 +122,7 @@ final class Doctor {
             guard let self = self else { return }
             let report = self.diagnose(fix: true, deep: false)
             self.maybeOfferDNSFix()
+            self.maybeOfferRulesRefresh()
             DispatchQueue.main.async {
                 self.lastReport = report
                 self.running = false
@@ -304,6 +312,26 @@ final class Doctor {
     /// If plain DNS is being blocked and the fix is not on, offer it - at most
     /// every few hours, never if the user said not to, and never silently: the
     /// change needs their password.
+    /// Cover All Apps keeps the firewall rules it was turned on with; updating
+    /// the app does not touch that root-owned file. When this version would
+    /// write different rules (1.4.1 added the QUIC fallback, for one), offer
+    /// to load them - once, since it needs the password.
+    private func maybeOfferRulesRefresh() {
+        guard Date().timeIntervalSince(lastRulesCheck) > 600 else { return }
+        lastRulesCheck = Date()
+        guard Transparent.daemonInstalled(),
+              let st = EngineStatus.fetch(), st.transparent,
+              let installed = try? String(contentsOfFile: Transparent.rulesetPath, encoding: .utf8),
+              let reply = Control.call(["cmd": "pf_ruleset"], timeout: 5),
+              let fresh = reply["ruleset"] as? String, !fresh.isEmpty
+        else { return }
+        let want = Transparent.rulesSignature(fresh)
+        guard want != Transparent.rulesSignature(installed),
+              want != defaults.string(forKey: "macdpi.rules.declined")
+        else { return }
+        DispatchQueue.main.async { [weak self] in self?.onOfferRulesRefresh?(fresh) }
+    }
+
     private func maybeOfferDNSFix() {
         guard !dnsPolicyNever,
               Date().timeIntervalSince(lastDNSProbe)

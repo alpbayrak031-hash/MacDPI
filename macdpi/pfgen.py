@@ -9,6 +9,13 @@ an `rdr on lo0` rule then redirects them to the engine's transparent listeners.
 The engine's own upstream connections must be exempt or they would be
 redirected straight back into the engine; they are identified by a reserved
 source-port band (see netio.py) rather than by process, which pf cannot match.
+
+IPv6: every redirect and block rule is `inet` (IPv4) only, so IPv6 traffic is
+deliberately left exactly as it was - it neither enters the engine nor gets
+blocked. The engine's transparent listeners are IPv4 loopback, so redirecting
+IPv6 there could not work anyway. The bypass table may still hold IPv6
+entries (a user can list one, and the always-bypass ranges include them);
+pf tables accept mixed families, and an IPv4 rule simply never matches them.
 """
 
 import ipaddress
@@ -23,6 +30,9 @@ ALWAYS_BYPASS = [
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
     "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
     "224.0.0.0/4", "240.0.0.0/4",
+    # IPv6 equivalents. The rules are IPv4-only today, so these change
+    # nothing yet; they keep the table complete if IPv6 rules are ever added.
+    "::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
 ]
 
 
@@ -44,8 +54,10 @@ def _classify(entry: str):
     ips = []
     try:
         for info in socket.getaddrinfo(entry, None, proto=socket.IPPROTO_TCP):
-            ip = info[4][0]
-            if info[0] == socket.AF_INET:                      # v4 only for now
+            ip = info[4][0].split("%")[0]
+            # Both families: an IPv6 address in the table is harmless for the
+            # IPv4 rules, and correct if IPv6 rules are ever added.
+            if info[0] in (socket.AF_INET, socket.AF_INET6):
                 ips.append(ip)
     except OSError:
         return []

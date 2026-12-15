@@ -125,6 +125,13 @@ async def multirec(up, data, ctx):
     await _send_chunks(up, chunks, ctx)
 
 
+# What `recver` writes over the ClientHello's record-layer version. Servers
+# look at the major byte at most (and TLS 1.3 tells them to ignore the field
+# entirely), so the major stays 3; the minor is one no TLS version has ever
+# used, so it cannot match a DPI signature listing the known ones.
+RECVER_VERSION = b"\x03\xff"
+
+
 async def recver(up, data, ctx):
     """Rewrite the record-layer version so a DPI box does not see TLS at all.
 
@@ -241,12 +248,6 @@ TLS_STRATEGIES = {
 DEFAULT_LADDER = ["recver", "tlsfrag", "tinyrec", "multirec",
                   "oob", "tlsfrag+oob", "multisplit+oob",
                   "multisplit", "split", "disorder", "direct"]
-
-# What `recver` writes over the ClientHello's record-layer version. Servers
-# look at the major byte at most (and TLS 1.3 tells them to ignore the field
-# entirely), so the major stays 3; the minor is one no TLS version has ever
-# used, so it cannot match a DPI signature listing the known ones.
-RECVER_VERSION = b"\x03\xff"
 
 
 # --- plain HTTP ------------------------------------------------------------

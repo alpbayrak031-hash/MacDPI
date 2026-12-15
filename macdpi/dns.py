@@ -25,6 +25,13 @@ TYPE_SRV = 33
 DOH_CONNECTIONS = 4
 # How long a provider that failed is set aside before it is tried again.
 PROVIDER_COOLDOWN = 120
+# After a DoH lookup fails, plain DNS is used for a while before DoH is tried
+# again. A censoring network is exactly where plain DNS is least trustworthy,
+# so the pause starts short and only grows while failures keep coming.
+DOH_BACKOFF_FIRST = 2.0
+DOH_BACKOFF_MAX = 30.0
+# How long a custom DoH hostname's bootstrap addresses are reused.
+BOOTSTRAP_TTL = 3600
 MAX_RESPONSE = 65536
 
 
@@ -180,6 +187,11 @@ class Resolver:
         self._slots = None
         self._discovery = None
         self._doh_broken_until = 0.0
+        self._doh_failures = 0
+        # Addresses of DoH providers given by hostname (a custom --doh URL),
+        # learned over another provider: name -> (ips, expiry).
+        self._bootstrap = {}
+        self._bootstrap_pending = {}
         # The (provider, strategy) that last worked, tried first next time so
         # every combination is not re-probed once one is known good.
         self._doh_pin = None
@@ -190,6 +202,8 @@ class Resolver:
         """Forget cached answers and re-arm DoH after a network change."""
         self._cache.clear()
         self._doh_broken_until = 0.0
+        self._doh_failures = 0
+        self._bootstrap.clear()
         self._doh_pin = None
         self._cooldown.clear()
         for conn in self._idle:
@@ -228,17 +242,36 @@ class Resolver:
         # are waiting on.
         return await asyncio.shield(task)
 
+    async def _try_doh(self, host: str, want_v6: bool):
+        try:
+            ips = await self._resolve_doh(host, want_v6)
+        except Exception as exc:                           # noqa: BLE001
+            self._doh_failures += 1
+            pause = min(DOH_BACKOFF_MAX,
+                        DOH_BACKOFF_FIRST * 2 ** (self._doh_failures - 1))
+            self._doh_broken_until = time.time() + pause
+            self.log.warn(f"DoH lookup failed for {host}: {exc} "
+                          f"(plain DNS for {pause:.0f}s)")
+            return []
+        self._doh_failures = 0
+        self._doh_broken_until = 0.0
+        return ips
+
     async def _lookup(self, host: str, want_v6: bool):
         ips = []
+        tried_doh = False
         if self.ctx.doh and time.time() >= self._doh_broken_until:
-            try:
-                ips = await self._resolve_doh(host, want_v6)
-            except Exception as exc:                       # noqa: BLE001
-                self.log.warn(f"DoH lookup failed for {host}: {exc}")
-                self._doh_broken_until = time.time() + 30
+            tried_doh = True
+            ips = await self._try_doh(host, want_v6)
 
         if not ips:
             ips = await self._resolve_system(host)
+
+        if not ips and self.ctx.doh and not tried_doh:
+            # Paused after a recent failure, but plain DNS has nothing for this
+            # name either - likely it is blocked there. Better one more DoH try
+            # than a certain failure.
+            ips = await self._try_doh(host, want_v6)
 
         if ips:
             ttl = max(60, min(self.ctx.dns_max_ttl, 300))
@@ -386,10 +419,57 @@ class Resolver:
                     late.close()
         return winner
 
+    async def _bootstrap_resolve(self, name: str):
+        """Addresses for a DoH provider that was given by hostname.
+
+        System DNS is the last thing to trust for this on a censoring network
+        (it may be blackholed or poisoned for exactly that name), so the name
+        is first looked up over one of the built-in providers, which are
+        addressed by IP and need no bootstrap. Each is dialled directly - no
+        pool, no discovery lock - so this cannot recurse into itself. A wrong
+        answer from any source is harmless: the provider's certificate is
+        verified against `name` when it is dialled.
+        """
+        hit = self._bootstrap.get(name)
+        if hit and hit[1] > time.time():
+            return hit[0]
+        # The provider's strategies are dialled in parallel; they share one
+        # bootstrap lookup instead of each starting its own.
+        task = self._bootstrap_pending.get(name)
+        if task is None:
+            task = asyncio.ensure_future(self._bootstrap_lookup(name))
+            self._bootstrap_pending[name] = task
+            task.add_done_callback(
+                lambda t, name=name: self._bootstrap_pending.pop(name, None))
+        return await asyncio.shield(task)
+
+    async def _bootstrap_lookup(self, name: str):
+        ips = []
+        helpers = [p for p in self._providers()
+                   if _looks_like_ip(p[0]) and p[1] != name][:2]
+        for helper in helpers:
+            conn = await self._race(helper)
+            if conn is None:
+                continue
+            try:
+                ips = await asyncio.wait_for(
+                    self._query(conn, name, TYPE_A), self.ctx.probe_timeout)
+            except Exception:                              # noqa: BLE001
+                ips = []
+            finally:
+                conn.close()
+            if ips:
+                break
+        if not ips:
+            ips = [ip for ip in await self._resolve_system(name) if ":" not in ip]
+        if ips:
+            self._bootstrap[name] = (ips, time.time() + BOOTSTRAP_TTL)
+        return ips
+
     async def _dial(self, provider, strategy):
         ip, dhost, _path = provider
         if not _looks_like_ip(ip):
-            candidates = await self._resolve_system(ip)
+            candidates = await self._bootstrap_resolve(ip)
             if not candidates:
                 raise ConnectionError(f"cannot resolve {ip}")
             ip = candidates[0]
