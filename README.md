@@ -149,8 +149,11 @@ still no man-in-the-middle and no need for the kernel headers Apple doesn't ship
   are redirected too, with the server name read from the game's own handshake,
   resolved over DoH (SRV records included) and the first packet split through
   that name. Sign-in already works over HTTPS; this adds the game servers.
-- **UDP is still not covered** — QUIC/HTTP-3 falls back to TCP; Minecraft
-  *Bedrock*, Discord voice and most game netcode run over UDP and need a VPN.
+- **QUIC is turned into TCP** — QUIC/HTTP-3 (UDP 443) can't be desynced, so
+  Cover All Apps refuses it instantly and apps fall back to TCP, which MacDPI
+  covers. All local; excluded sites keep QUIC; `--allow-quic` turns it off.
+- **Other UDP is still not covered** — Minecraft *Bedrock*, Discord voice,
+  Roblox gameplay and most game netcode run over UDP and need a VPN.
 
 ---
 
@@ -258,8 +261,8 @@ Either way your network settings are returned to normal.
 
 - **IP-level blocking** — if the route to a server is dropped, no first-packet
   trick helps. Use a VPN or Tor.
-- **UDP** — QUIC, game traffic, and voice are out of scope; QUIC falls back to
-  TCP, the rest needs a VPN.
+- **UDP** — game traffic and voice are out of scope and need a VPN. QUIC is
+  pushed back to TCP in Cover All Apps mode.
 - **A trusted interception device you're required to use** — if your Mac has a
   corporate root certificate installed, the network can decrypt regardless.
 - **Apps that ignore both the system proxy and are excluded** — nothing to do.

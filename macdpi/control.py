@@ -188,6 +188,7 @@ class ControlServer:
             http_port=self.ctx.tproxy_http_port,
             raw_port=self.ctx.tproxy_raw_port,
             mc_ports=self.ctx.mc_ports or [],
+            block_quic=not self.ctx.allow_quic,
         )
         return {"ok": True, "ruleset": text}
 

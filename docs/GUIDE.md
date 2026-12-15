@@ -178,9 +178,13 @@ resolve.
 **What still isn't covered.** Connections on 80/443 with no SNI and no Host
 header can't be routed by name and are dropped rather than guessed at; these
 are rare for real web traffic, and the exclude list handles any that matter.
-QUIC/HTTP-3 (UDP) is not redirected; apps generally fall back to TCP. Minecraft
-*Bedrock* and most game voice/netcode are UDP and need a VPN. IPv6 is left
-untouched for now.
+QUIC/HTTP-3 (UDP) cannot be desynced, so Cover All Apps refuses it outright
+(`block return` on UDP 443): an app's QUIC attempt fails instantly and it falls
+back to TCP, which is redirected through MacDPI like everything else. Excluded
+sites keep their QUIC, nothing is sent anywhere else, and `--allow-quic` turns
+this off. Other UDP - Minecraft *Bedrock*, most game voice/netcode, Roblox
+gameplay - is untouched: it cannot be desynced without a root network extension
+or carried without a server outside the network. IPv6 is left untouched for now.
 
 **Turning it off** removes the `pf` rule, restores your normal `pf` ruleset
 (pf is left enabled with Apple's defaults, so nothing else that relies on it
@@ -393,6 +397,8 @@ Useful options to `start`:
     --port 8881       change the listen port
 -v, --verbose         log every connection and the strategy it used
     --dns-server             answer this Mac's DNS lookups over DoH (see above)
+    --allow-quic             in Cover All Apps, let QUIC through instead of
+                             forcing apps back to TCP
     --watchdog               let the self-check restart the engine (under launchd)
     --minecraft-ports 25565  TCP ports covered as Minecraft Java, or 'off'
     --wait-for-network 300   wait N seconds for a connection before serving

@@ -111,6 +111,8 @@ class Context:
     tproxy_raw_port: int = 8425
     # TCP ports treated as Minecraft Java multiplayer when covering all apps.
     mc_ports: list = field(default_factory=lambda: [25565])
+    # Cover All Apps refuses QUIC (UDP 443) so apps fall back to TCP; this keeps it.
+    allow_quic: bool = False
 
 
 class Log:
@@ -193,6 +195,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--minecraft-route", action="store_true",
                    help="run ONLY the Minecraft route listener (a dedicated,\n"
                         "lightweight process the game-route agent connects to)")
+    p.add_argument("--allow-quic", action="store_true",
+                   help="in 'cover all apps' mode, let QUIC (UDP 443) through "
+                        "instead of refusing it so apps fall back to TCP")
     p.add_argument("--minecraft-ports", default="25565",
                    help="comma-separated TCP ports covered as Minecraft Java "
                         "when covering all apps, or 'off' (default: %(default)s)")
@@ -223,6 +228,7 @@ def context_from_args(args) -> Context:
         dns_server=args.dns_server,
         watchdog=args.watchdog,
         dns_port=args.dns_port,
+        allow_quic=args.allow_quic,
     )
     mc = args.minecraft_ports.strip().lower()
     if mc in ("off", "no", "none", ""):

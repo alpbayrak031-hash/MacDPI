@@ -61,7 +61,7 @@ def resolve_bypass(entries):
 
 
 def build_ruleset(entries, tls_port=8443, http_port=8480,
-                  raw_port=8425, mc_ports=(25565,)) -> str:
+                  raw_port=8425, mc_ports=(25565,), block_quic=True) -> str:
     """Produce the full pf.conf text for transparent interception."""
     bypass = ALWAYS_BYPASS + resolve_bypass(entries)
     # A pf table literal: one indented, backslash-continued list.
@@ -77,6 +77,16 @@ def build_ruleset(entries, tls_port=8443, http_port=8480,
         "\npass out quick route-to (lo0 127.0.0.1) inet proto tcp from any "
         f"to !<macdpi_bypass> port {port} flags S/SA keep state"
         for port in mc_ports)
+
+    # QUIC (HTTP/3) is UDP, which the engine cannot carry or desync. Refusing
+    # it outright - "block return" answers with an ICMP unreachable, so the app
+    # learns at once instead of waiting out a timeout - makes QUIC apps fall
+    # back to TCP, which the rules above send through MacDPI. Excluded sites
+    # keep their QUIC. Nothing leaves the Mac; no server is involved.
+    quic = ("\n# QUIC/HTTP3 is UDP and cannot be desynced: refuse it so apps fall back\n"
+            "# to TCP, which is covered above. Excluded sites keep QUIC.\n"
+            "block return out quick inet proto udp from any to !<macdpi_bypass> port 443"
+            if block_quic else "")
 
     # pf demands rules grouped by class in a fixed order: normalization, then
     # translation (nat/rdr), then filtering. Apple's own anchors span all three
@@ -112,7 +122,7 @@ anchor "com.apple/*"
 pass out quick inet proto tcp from any port {SRC_PORT_LOW}:{SRC_PORT_HIGH} to any flags S/SA keep state
 # Everything else on 80/443 is forced onto lo0, where the rdr rules above act.
 pass out quick route-to (lo0 127.0.0.1) inet proto tcp from any to !<macdpi_bypass> port 443 flags S/SA keep state
-pass out quick route-to (lo0 127.0.0.1) inet proto tcp from any to !<macdpi_bypass> port 80  flags S/SA keep state{mc_route}
+pass out quick route-to (lo0 127.0.0.1) inet proto tcp from any to !<macdpi_bypass> port 80  flags S/SA keep state{mc_route}{quic}
 
 load anchor "com.apple" from "/etc/pf.anchors/com.apple"
 """
