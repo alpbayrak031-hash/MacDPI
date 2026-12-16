@@ -1,6 +1,7 @@
 """Entry point: python3 -m macdpi"""
 
 import asyncio
+import os
 import resource
 import signal
 import sys
@@ -11,6 +12,8 @@ from .control import ControlServer
 from .dns import Resolver
 from .dnsserver import DnsServer
 from .doctor import Doctor, EXIT_RESTART
+from . import masque
+from .udprelay import RobloxRelay
 from .proxy import Proxy
 
 
@@ -119,6 +122,25 @@ async def serve(ctx, log):
                          f"(redirected Minecraft :{ports})")
         log.info("transparent mode on: load the pf rules to cover all apps")
 
+    # Roblox game traffic (UDP), carried through WARP on its own thread.
+    roblox_relay = None
+    if ctx.transparent and ctx.roblox_relay:
+        for attempt in range(20):
+            try:
+                roblox_relay = RobloxRelay(ctx.roblox_relay_port, log,
+                                           proxy_port=ctx.port).start()
+                break
+            except OSError as exc:
+                roblox_relay = None
+                if attempt == 19:
+                    log.error("cannot open the Roblox relay on "
+                              f"{ctx.roblox_relay_port}: {exc}")
+                else:
+                    await asyncio.sleep(0.5)
+        tproxy_checks.append(("roblox-relay", roblox_relay))
+        if roblox_relay is not None:
+            log.info(f"Roblox relay on 127.0.0.1:{ctx.roblox_relay_port} (udp, through WARP)")
+
     # The Minecraft route listener is NOT started here. It runs in its own
     # dedicated process (--minecraft-route, see _serve_minecraft_route) on its
     # own event loop, so the cover-all-apps web flood on this engine can never
@@ -148,6 +170,12 @@ async def serve(ctx, log):
                     can_restart=ctx.watchdog)
 
     control = ControlServer(ctx, prox, resolver, log, stop, dns_server, doctor)
+    control.roblox_relay = roblox_relay
+
+    # First run: register this Mac's free, anonymous WARP device in the
+    # background, so "Play Roblox Through WARP" works the moment it is switched on.
+    if not os.environ.get("MACDPI_NO_WARP_REGISTER"):
+        masque.register_in_background(f"http://127.0.0.1:{ctx.port}", log)
     try:
         await control.start()
     except OSError as exc:
@@ -180,6 +208,8 @@ async def serve(ctx, log):
         await dns_server.close()
     for task in tasks:
         task.cancel()
+    if roblox_relay is not None:
+        roblox_relay.stop()
     await control.close()
     prox.save_state()
     return doctor.restart_reason

@@ -240,6 +240,21 @@ final class Doctor {
                     return Self.waitForEngine()
                 })
             }
+            // The loaded firewall rules send Roblox game traffic to the relay,
+            // but the engine is not running it: Roblox would lose every game.
+            if st.transparent, Transparent.daemonInstalled(),
+               let rules = try? String(contentsOfFile: Transparent.rulesetPath, encoding: .utf8),
+               rules.contains("proto udp from any to 128.116.0.0/17"),
+               let reply = Control.call(["cmd": "relay"], timeout: 3),
+               reply["relay"] is NSNull || reply["relay"] == nil {
+                out.append(tryFix(id: "relay-missing", title: "Roblox relay was not running", fix: fix,
+                    detail: "The firewall sends Roblox game traffic to the relay, so the engine was "
+                        + "restarted with it.") {
+                    Installer.installEngineAgent(transparent: true, robloxRelay: true)
+                    _ = LaunchAgent.reload(LaunchAgent.engineLabel)
+                    return Self.waitForEngine()
+                })
+            }
             if Transparent.daemonInstalled() && !st.transparent {
                 out.append(tryFix(id: "pf-mismatch", title: "Firewall redirect had nothing listening", fix: fix,
                     detail: "The all-apps firewall rule was loaded but the engine had no matching listeners, "

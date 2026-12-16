@@ -72,8 +72,13 @@ def resolve_bypass(entries):
     return out
 
 
+ROBLOX_NETS = ("128.116.0.0/17",)
+ROBLOX_GAME_PORTS = "49152:65535"
+
+
 def build_ruleset(entries, tls_port=8443, http_port=8480,
-                  raw_port=8425, mc_ports=(25565,), block_quic=True) -> str:
+                  raw_port=8425, mc_ports=(25565,), block_quic=True,
+                  roblox_port=None) -> str:
     """Produce the full pf.conf text for transparent interception."""
     bypass = ALWAYS_BYPASS + resolve_bypass(entries)
     # A pf table literal: one indented, backslash-continued list.
@@ -100,6 +105,24 @@ def build_ruleset(entries, tls_port=8443, http_port=8480,
             "block return out quick inet proto udp from any to !<macdpi_bypass> port 443"
             if block_quic else "")
 
+    # Roblox relay (udprelay.py): the game's UDP flows to Roblox's servers go to
+    # a local relay, which carries them through WARP. Its direct fallback
+    # sockets sit in the reserved source-port band and pass straight out.
+    rbx_rdr = rbx_pass = ""
+    if roblox_port:
+        nets = " ".join(ROBLOX_NETS)
+        rbx_rdr = "".join(
+            f"\nrdr pass on lo0 inet proto udp from any to {net} "
+            f"port {ROBLOX_GAME_PORTS} -> 127.0.0.1 port {roblox_port}"
+            for net in ROBLOX_NETS)
+        rbx_pass = (
+            "\n# Roblox game traffic (UDP) to the relay (through WARP); its direct\n"
+            "# fallback sockets use the reserved band and go straight out.\n"
+            f"pass out quick inet proto udp from any port {SRC_PORT_LOW}:{SRC_PORT_HIGH} "
+            f"to {{ {nets} }} keep state\n"
+            f"pass out quick route-to (lo0 127.0.0.1) inet proto udp from any "
+            f"to {{ {nets} }} port {ROBLOX_GAME_PORTS} keep state")
+
     # pf demands rules grouped by class in a fixed order: normalization, then
     # translation (nat/rdr), then filtering. Apple's own anchors span all three
     # classes, so our rules have to be woven in beside the matching class rather
@@ -123,7 +146,7 @@ rdr-anchor "com.apple/*"
 # these rdr rules then catch them - that is what makes the Mac's own traffic
 # covered, not just traffic forwarded from other devices.
 rdr pass on lo0 inet proto tcp from any to !<macdpi_bypass> port 443 -> 127.0.0.1 port {tls_port}
-rdr pass on lo0 inet proto tcp from any to !<macdpi_bypass> port 80  -> 127.0.0.1 port {http_port}{mc_rdr}
+rdr pass on lo0 inet proto tcp from any to !<macdpi_bypass> port 80  -> 127.0.0.1 port {http_port}{mc_rdr}{rbx_rdr}
 
 # --- filtering --------------------------------------------------------------
 dummynet-anchor "com.apple/*"
@@ -134,7 +157,7 @@ anchor "com.apple/*"
 pass out quick inet proto tcp from any port {SRC_PORT_LOW}:{SRC_PORT_HIGH} to any flags S/SA keep state
 # Everything else on 80/443 is forced onto lo0, where the rdr rules above act.
 pass out quick route-to (lo0 127.0.0.1) inet proto tcp from any to !<macdpi_bypass> port 443 flags S/SA keep state
-pass out quick route-to (lo0 127.0.0.1) inet proto tcp from any to !<macdpi_bypass> port 80  flags S/SA keep state{mc_route}{quic}
+pass out quick route-to (lo0 127.0.0.1) inet proto tcp from any to !<macdpi_bypass> port 80  flags S/SA keep state{mc_route}{rbx_pass}{quic}
 
 load anchor "com.apple" from "/etc/pf.anchors/com.apple"
 """

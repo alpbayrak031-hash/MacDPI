@@ -152,8 +152,15 @@ still no man-in-the-middle and no need for the kernel headers Apple doesn't ship
 - **QUIC is turned into TCP** — QUIC/HTTP-3 (UDP 443) can't be desynced, so
   Cover All Apps refuses it instantly and apps fall back to TCP, which MacDPI
   covers. All local; excluded sites keep QUIC; `--allow-quic` turns it off.
-- **Other UDP is still not covered** — Minecraft *Bedrock*, Discord voice,
-  Roblox gameplay and most game netcode run over UDP and need a VPN.
+- **Roblox games through WARP** — on networks that cut Roblox's game
+  connection right after joining, *Play Roblox Through WARP* carries that
+  traffic (and only that) through Cloudflare's free WARP service, over an
+  HTTP/2 connection on port 443 that MacDPI's TLS tricks get past the network.
+  MacDPI registers a free, anonymous WARP device for the Mac on first run (no
+  account or email; [Cloudflare's WARP terms](https://www.cloudflare.com/application/terms/)
+  apply). If WARP can't be reached the game connects directly as before.
+- **Other UDP is still not covered** — Minecraft *Bedrock*, Discord voice and
+  most other game netcode run over UDP and need a VPN.
 
 ---
 
@@ -261,8 +268,9 @@ Either way your network settings are returned to normal.
 
 - **IP-level blocking** — if the route to a server is dropped, no first-packet
   trick helps. Use a VPN or Tor.
-- **UDP** — game traffic and voice are out of scope and need a VPN. QUIC is
-  pushed back to TCP in Cover All Apps mode.
+- **UDP** — game traffic and voice are out of scope and need a VPN, except
+  Roblox games (through WARP, above). QUIC is pushed back to TCP in Cover All
+  Apps mode.
 - **A trusted interception device you're required to use** — if your Mac has a
   corporate root certificate installed, the network can decrypt regardless.
 - **Apps that ignore both the system proxy and are excluded** — nothing to do.

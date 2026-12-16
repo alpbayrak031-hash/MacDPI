@@ -323,6 +323,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     action: #selector(editExclusions), keyEquivalent: "")
                 excl.target = self
                 menu.addItem(excl)
+                let relay = NSMenuItem(title: "Play Roblox Through WARP",
+                                       action: #selector(toggleRobloxRelay), keyEquivalent: "")
+                relay.target = self
+                relay.state = Installer.engineAgentHasRobloxRelay() ? .on : .off
+                relay.toolTip = "Carries Roblox's game connection through Cloudflare WARP, "
+                    + "for networks that cut the game right after joining."
+                menu.addItem(relay)
             }
 
             let dnsOn = st.dnsServer && SystemDNS.isPointedAtUs()
@@ -520,10 +527,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let box = NSAlert()
         box.messageText = "Update the Cover All Apps rules?"
         box.informativeText = """
-        This version of MacDPI has new firewall rules for Cover All Apps - apps \
-        that use QUIC (HTTP/3) are now switched to ordinary TCP so MacDPI covers \
-        them too. Your Mac is still using the old rules. Loading the new ones \
-        needs your password once.
+        This version of MacDPI has new firewall rules for Cover All Apps - for \
+        example, Roblox games now go through Cloudflare's free WARP service, so \
+        they work on networks that cut them after joining. Your Mac is still \
+        using the old rules. Loading the new ones needs your password once.
         """
         box.addButton(withTitle: "Update")
         box.addButton(withTitle: "Not Now")
@@ -645,6 +652,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return false
     }
 
+    @objc private func toggleRobloxRelay() {
+        Doctor.shared.userActed()
+        let on = Installer.engineAgentHasRobloxRelay()
+        if !on {
+            let box = NSAlert()
+            box.messageText = "Play Roblox through Cloudflare WARP?"
+            box.informativeText = """
+            On some networks Roblox joins a game and then loses the connection \
+            ("Lost connection to the game server"), because a filter recognises the \
+            game's traffic and cuts it. This carries Roblox's game traffic, and \
+            only that, through Cloudflare's free WARP service, inside an encrypted \
+            connection MacDPI gets past the network. Everything else on your Mac \
+            is unaffected. You can turn it off here at any time.
+
+            MacDPI uses a free, anonymous WARP device it registered for this Mac \
+            (no account or email), under Cloudflare's WARP terms: \
+            cloudflare.com/application/terms
+
+            Updating the firewall rules needs your password.
+            """
+            box.addButton(withTitle: "Turn On")
+            box.addButton(withTitle: "Cancel")
+            guard box.runModal() == .alertFirstButtonReturn else { return }
+        }
+        setRobloxRelay(!on)
+    }
+
+    private func setRobloxRelay(_ enable: Bool) {
+        // The engine generates the rules from its own settings, so it is
+        // restarted first, and the rules follow it.
+        Installer.installEngineAgent(transparent: true, robloxRelay: enable)
+        Installer.setRobloxWanted(enable)
+        bringEngineUp()
+        guard let reply = Control.call(["cmd": "pf_ruleset"], timeout: 5),
+              let ruleset = reply["ruleset"] as? String, !ruleset.isEmpty,
+              Transparent.reloadRules(ruleset: ruleset,
+                  reason: "MacDPI needs your password to send Roblox games through WARP.")
+        else {
+            // Password cancelled (or no rules): put the engine back as it was.
+            Installer.setRobloxWanted(!enable)
+            Installer.installEngineAgent(transparent: true, robloxRelay: !enable)
+            bringEngineUp()
+            refresh()
+            return
+        }
+        refresh()
+    }
+
     @objc private func toggleAllApps() {
         Doctor.shared.userActed()
         let currentlyOn = (status?.transparent ?? false) && Transparent.daemonInstalled()
@@ -666,6 +721,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         A handful of non-web services use these ports too; if something \
         misbehaves you can exclude it, or turn this off again. Private and local \
         addresses are never touched.
+
+        Roblox games are carried through Cloudflare's free WARP service too, so \
+        they work on networks that cut them right after joining.
         """
         intro.addButton(withTitle: "Continue")
         intro.addButton(withTitle: "Cancel")
@@ -870,6 +928,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Setting up will:
           •  install the engine so it starts at login
           •  ask for your password once, to change the system proxy setting
+          •  register a free, anonymous Cloudflare WARP device for this Mac \
+        (no account or email; Cloudflare's WARP terms apply), used only for \
+        Roblox games when Cover All Apps is on
 
         You can undo all of it later from the menu bar.
         """

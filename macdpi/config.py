@@ -113,6 +113,9 @@ class Context:
     mc_ports: list = field(default_factory=lambda: [25565])
     # Cover All Apps refuses QUIC (UDP 443) so apps fall back to TCP; this keeps it.
     allow_quic: bool = False
+    # Carry Roblox game traffic (UDP) through Cloudflare WARP (udprelay.py).
+    roblox_relay: bool = False
+    roblox_relay_port: int = 8427
 
 
 class Log:
@@ -195,6 +198,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--minecraft-route", action="store_true",
                    help="run ONLY the Minecraft route listener (a dedicated,\n"
                         "lightweight process the game-route agent connects to)")
+    p.add_argument("--roblox-relay", action="store_true",
+                   help="with --transparent: carry Roblox game traffic (UDP) "
+                        "through Cloudflare WARP, past filters that cut the "
+                        "game connection")
+    p.add_argument("--roblox-relay-port", type=int, default=8427,
+                   help=argparse.SUPPRESS)
     p.add_argument("--allow-quic", action="store_true",
                    help="in 'cover all apps' mode, let QUIC (UDP 443) through "
                         "instead of refusing it so apps fall back to TCP")
@@ -229,6 +238,8 @@ def context_from_args(args) -> Context:
         watchdog=args.watchdog,
         dns_port=args.dns_port,
         allow_quic=args.allow_quic,
+        roblox_relay=args.roblox_relay,
+        roblox_relay_port=args.roblox_relay_port,
     )
     mc = args.minecraft_ports.strip().lower()
     if mc in ("off", "no", "none", ""):

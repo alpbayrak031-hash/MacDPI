@@ -149,6 +149,15 @@ class ControlServer:
             "bypass_count": len(_load_bypass()),
         }
 
+    def _cmd_relay(self, request):
+        """The Roblox relay: its state; {"set": {"warp": bool}} switches the route."""
+        relay = getattr(self, "roblox_relay", None)
+        if relay is None:
+            return {"ok": True, "relay": None}
+        if isinstance(request.get("set"), dict):
+            relay.configure(request["set"])
+        return {"ok": True, "relay": relay.report()}
+
     def _cmd_health(self, _request):
         """The engine's own view of its health (see doctor.py)."""
         if self.doctor is None:
@@ -189,6 +198,8 @@ class ControlServer:
             raw_port=self.ctx.tproxy_raw_port,
             mc_ports=self.ctx.mc_ports or [],
             block_quic=not self.ctx.allow_quic,
+            roblox_port=(self.ctx.roblox_relay_port
+                         if self.ctx.roblox_relay else None),
         )
         return {"ok": True, "ruleset": text}
 

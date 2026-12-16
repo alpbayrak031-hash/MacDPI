@@ -5,7 +5,8 @@ import Foundation
 enum Installer {
     /// The command line the engine job should run for this build of the app.
     static func engineArguments(python: String, port: Int,
-                                transparent: Bool, dns: Bool = false) -> [String] {
+                                transparent: Bool, dns: Bool = false,
+                                robloxRelay: Bool = false) -> [String] {
         var args = [python] + Paths.pythonOptions + [
             "-m", "macdpi",
             "--port", String(port),
@@ -24,20 +25,36 @@ enum Installer {
             // resolve names themselves before any proxy is involved.
             args.append("--dns-server")
         }
+        if transparent && robloxRelay {
+            // Carry Roblox game traffic (UDP) through Cloudflare WARP.
+            args.append("--roblox-relay")
+        }
         return args
     }
 
+    /// Roblox games go through WARP whenever Cover All Apps is on, unless the
+    /// user switched that off in the menu.
+    static var robloxWanted: Bool {
+        !UserDefaults.standard.bool(forKey: "macdpi.roblox.off")
+    }
+
+    static func setRobloxWanted(_ on: Bool) {
+        UserDefaults.standard.set(!on, forKey: "macdpi.roblox.off")
+    }
+
     static func installEngineAgent(port: Int = 8881, transparent: Bool = false,
-                                   dns: Bool? = nil) {
+                                   dns: Bool? = nil, robloxRelay: Bool? = nil) {
         // Unless told otherwise, keep whatever the installed job already had.
         let dns = dns ?? engineAgentHasDNS()
+        let robloxRelay = robloxRelay ?? robloxWanted
         guard let python = Paths.findPython() else { return }
         try? FileManager.default.createDirectory(
             atPath: Paths.stateDir, withIntermediateDirectories: true)
         LaunchAgent.write(
             label: LaunchAgent.engineLabel,
             programArguments: engineArguments(python: python, port: port,
-                                              transparent: transparent, dns: dns),
+                                              transparent: transparent, dns: dns,
+                                              robloxRelay: robloxRelay),
             workingDirectory: Paths.engineDir,
             logPath: Paths.logPath,
             keepAlive: true,
@@ -78,6 +95,12 @@ enum Installer {
     static func engineAgentIsTransparent() -> Bool {
         let args = job(LaunchAgent.engineLabel)?["ProgramArguments"] as? [String]
         return args?.contains("--transparent") ?? false
+    }
+
+    /// Whether the installed engine agent carries Roblox games through WARP.
+    static func engineAgentHasRobloxRelay() -> Bool {
+        let args = job(LaunchAgent.engineLabel)?["ProgramArguments"] as? [String]
+        return args?.contains("--roblox-relay") ?? false
     }
 
     /// Whether the installed engine agent currently carries --dns-server.
@@ -146,6 +169,9 @@ enum Installer {
         let installed = engine["ProgramArguments"] as? [String] ?? []
         let transparent = installed.contains("--transparent")
         let dns = installed.contains("--dns-server")
+        // Cover All Apps users get Roblox-through-WARP with this version (the
+        // Doctor then offers to load the matching firewall rules).
+        let robloxRelay = transparent && robloxWanted
         var port = 8881
         if let flag = installed.firstIndex(of: "--port"), flag + 1 < installed.count,
            let value = Int(installed[flag + 1]) {
@@ -155,13 +181,15 @@ enum Installer {
         var stale = (engine["WorkingDirectory"] as? String) != Paths.engineDir
         if let python = Paths.findPython(),
            installed != engineArguments(python: python, port: port,
-                                        transparent: transparent, dns: dns) {
+                                        transparent: transparent, dns: dns,
+                                        robloxRelay: robloxRelay) {
             stale = true
         }
         let outdated = EngineStatus.fetch().map { $0.version != AppVersion.current } ?? false
 
         if stale {
-            installEngineAgent(port: port, transparent: transparent, dns: dns)
+            installEngineAgent(port: port, transparent: transparent, dns: dns,
+                               robloxRelay: robloxRelay)
         }
         if stale || outdated {
             if !LaunchAgent.reload(LaunchAgent.engineLabel) {
