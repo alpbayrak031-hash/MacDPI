@@ -21,6 +21,7 @@ carries in "cover all apps" mode can never delay a game packet.
 """
 
 import asyncio
+import ipaddress
 import glob
 import os
 import random
@@ -30,7 +31,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from . import masque, warp
+from . import masque, warp, warptcp
 from .netio import SRC_PORT_LOW, SRC_PORT_HIGH
 
 ROBLOX_LOG_DIR = os.path.expanduser("~/Library/Logs/Roblox")
@@ -121,7 +122,9 @@ class WarpLink:
         self.proxy_port = proxy_port
         self.state = None
         self.tunnel = None
-        self.flows = {}                      # inner source port -> Flow
+        self.flows = {}                      # inner source port -> Flow (UDP)
+        self.tcp = {}                        # inner source port -> TcpConn
+        self.stopping = False
         self.ident = 0
         self.failed_at = None
         self.last_error = None
@@ -182,27 +185,62 @@ class WarpLink:
             return tunnel
         raise ConnectionError(f"no WARP endpoint answered ({last})")
 
-    def add(self, flow):
+    def _free_port(self):
         while True:
             port = random.randint(20000, 60999)
-            if port not in self.flows:
-                self.flows[port] = flow
+            if port not in self.flows and port not in self.tcp:
                 return port
+
+    def add(self, flow):
+        port = self._free_port()
+        self.flows[port] = flow
+        return port
 
     def remove(self, port):
         self.flows.pop(port, None)
 
-    def send(self, flow, data):
+    def add_tcp(self, conn):
+        port = self._free_port()
+        self.tcp[port] = conn
+        return port
+
+    def remove_tcp(self, port):
+        self.tcp.pop(port, None)
+
+    @property
+    def address(self):
+        return self.state["v4"]
+
+    def next_ident(self):
+        self.ident = (self.ident + 1) & 0xFFFF
+        return self.ident
+
+    def send_packet(self, packet):
         if not self.up:
+            if self.stopping:
+                return
             # Dropped meanwhile: reopen in the background, once.
             if self._opening is None or self._opening.done():
                 asyncio.ensure_future(self.ensure())
             return
-        self.ident = (self.ident + 1) & 0xFFFF
-        self.tunnel.send(warp.ipv4_udp(self.state["v4"], flow.inner_port,
-                                       flow.dest[0], flow.dest[1], data, self.ident))
+        self.tunnel.send(packet)
+
+    def send(self, flow, data):
+        if not self.up:
+            self.send_packet(b"")
+            return
+        self.send_packet(warp.ipv4_udp(self.address, flow.inner_port,
+                                       flow.dest[0], flow.dest[1], data, self.next_ident()))
 
     def _on_packet(self, packet):
+        if len(packet) > 9 and packet[9] == 6:
+            seg = warptcp.parse(packet)
+            if seg is None:
+                return
+            conn = self.tcp.get(seg.dport)
+            if conn is not None and (conn.dst, conn.dport) == (seg.src, seg.sport):
+                conn.on_segment(seg)
+            return
         parsed = warp.parse_ipv4_udp(packet)
         if parsed is None:
             return
@@ -219,7 +257,9 @@ class WarpLink:
         t = self.tunnel
         return {"up": self.up, "endpoint": t.endpoint if t else None,
                 "opens": self.opens, "error": self.last_error,
-                "registered": bool(self.state), "stats": dict(t.stats) if t else None}
+                "registered": bool(self.state), "stats": dict(t.stats) if t else None,
+                "tcp": [{"server": f"{c.dst}:{c.dport}", "state": c.state, **c.stats}
+                        for c in list(self.tcp.values())]}
 
 
 class Flow:
@@ -331,8 +371,11 @@ class _Listener(asyncio.DatagramProtocol):
 class RobloxRelay:
     """The relay, on its own thread and event loop."""
 
-    def __init__(self, port, log, proxy_port=None, use_warp=True):
+    def __init__(self, port, log, proxy_port=None, use_warp=True, gateway_port=None):
         self.port = port
+        self.gateway_port = gateway_port
+        self.gateway = None                  # the TCP-through-WARP gateway (asyncio.Server)
+        self._gateway_tasks = set()
         self.log = log
         self.log_dir = ROBLOX_LOG_DIR
         self.proxy_port = proxy_port
@@ -363,8 +406,14 @@ class RobloxRelay:
         try:
             loop.run_until_complete(loop.create_datagram_endpoint(
                 lambda: _Listener(self), local_addr=("127.0.0.1", self.port)))
+            if self.gateway_port:
+                self.gateway = loop.run_until_complete(asyncio.start_server(
+                    self._gateway_client, "127.0.0.1", self.gateway_port,
+                    reuse_address=True, backlog=128))
         except OSError as exc:
             self._error = exc
+            if self.transport is not None:
+                self.transport.close()
             self._ready.set()
             return
         self._ready.set()
@@ -395,14 +444,22 @@ class RobloxRelay:
             flow.close()
         self.flows.clear()
         if self.warp is not None:
+            for conn in list(self.warp.tcp.values()):
+                conn.abort()
+            self.warp.stopping = True
             self.warp.close()
         if self.transport is not None:
             self.transport.close()
+        if self.gateway is not None:
+            self.gateway.close()
+        for task in list(self._gateway_tasks):
+            task.cancel()
         sweeper = getattr(self, "_sweeper", None)
         if sweeper is not None:
             sweeper.cancel()
-        # Let the cancellation and transport closes run, then stop.
-        self.loop.call_later(0.05, self.loop.stop)
+        # Let the cancellation, the gateway handlers and transport closes run,
+        # then stop.
+        self.loop.call_later(0.2, self.loop.stop)
 
     # -- the doctor checks a listener through these, like an asyncio Server --
 
@@ -413,6 +470,62 @@ class RobloxRelay:
     def sockets(self):
         sock = self.transport.get_extra_info("socket") if self.transport else None
         return [sock] if sock is not None else []
+
+    # -- TCP through WARP: an HTTP CONNECT gateway for the engine ---------------
+
+    async def _gateway_client(self, reader, writer):
+        """`CONNECT ip:port` from the engine -> a TCP connection inside WARP.
+
+        Answers 503 at once when WARP is unavailable, so the caller falls back
+        to its own direct route; 502 when the server does not answer.
+        """
+        conn = None
+        task = asyncio.current_task()
+        self._gateway_tasks.add(task)
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)
+            parts = head.split(b"\r\n", 1)[0].decode("latin-1").split()
+            if len(parts) < 2 or parts[0] != "CONNECT":
+                writer.write(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                return
+            host, _, port = parts[1].rpartition(":")
+            try:
+                ip = str(ipaddress.IPv4Address(host))
+                port = int(port)
+            except ValueError:
+                writer.write(b"HTTP/1.1 400 IPv4 address required\r\n\r\n")
+                return
+            link = self.warp
+            if link is None or await link.ensure() is None:
+                writer.write(b"HTTP/1.1 503 WARP unavailable\r\n\r\n")
+                return
+            conn = warptcp.TcpConn(link, ip, port, writer)
+            try:
+                await conn.connect()
+            except (OSError, asyncio.TimeoutError) as exc:
+                writer.write(f"HTTP/1.1 502 {exc.__class__.__name__}\r\n\r\n".encode())
+                conn = None
+                return
+            writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    conn.shutdown()
+                    break
+                await conn.write(data)
+            await conn.closed.wait()
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError, OSError):
+            pass
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._gateway_tasks.discard(task)
+            if conn is not None and conn.state != "CLOSED":
+                conn.abort()
+            try:
+                writer.close()
+            except (OSError, RuntimeError):
+                pass
 
     # -- traffic -----------------------------------------------------------------
 

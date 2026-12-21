@@ -116,6 +116,7 @@ class Context:
     # Carry Roblox game traffic (UDP) through Cloudflare WARP (udprelay.py).
     roblox_relay: bool = False
     roblox_relay_port: int = 8427
+    warp_gateway_port: int = 8428
 
 
 class Log:
@@ -204,6 +205,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "game connection")
     p.add_argument("--roblox-relay-port", type=int, default=8427,
                    help=argparse.SUPPRESS)
+    p.add_argument("--warp-gateway-port", type=int, default=8428,
+                   help=argparse.SUPPRESS)
     p.add_argument("--allow-quic", action="store_true",
                    help="in 'cover all apps' mode, let QUIC (UDP 443) through "
                         "instead of refusing it so apps fall back to TCP")
@@ -240,6 +243,7 @@ def context_from_args(args) -> Context:
         allow_quic=args.allow_quic,
         roblox_relay=args.roblox_relay,
         roblox_relay_port=args.roblox_relay_port,
+        warp_gateway_port=args.warp_gateway_port,
     )
     mc = args.minecraft_ports.strip().lower()
     if mc in ("off", "no", "none", ""):

@@ -152,13 +152,15 @@ still no man-in-the-middle and no need for the kernel headers Apple doesn't ship
 - **QUIC is turned into TCP** — QUIC/HTTP-3 (UDP 443) can't be desynced, so
   Cover All Apps refuses it instantly and apps fall back to TCP, which MacDPI
   covers. All local; excluded sites keep QUIC; `--allow-quic` turns it off.
-- **Roblox games through WARP** — on networks that cut Roblox's game
-  connection right after joining, *Play Roblox Through WARP* carries that
-  traffic (and only that) through Cloudflare's free WARP service, over an
-  HTTP/2 connection on port 443 that MacDPI's TLS tricks get past the network.
-  MacDPI registers a free, anonymous WARP device for the Mac on first run (no
-  account or email; [Cloudflare's WARP terms](https://www.cloudflare.com/application/terms/)
-  apply). If WARP can't be reached the game connects directly as before.
+- **Games through WARP** — on networks that block games or cut them right
+  after joining, *Play Games Through WARP* (on with Cover All Apps) carries
+  Roblox game traffic and Minecraft Java server connections (the server list
+  and the game itself), and only those, through Cloudflare's free WARP service,
+  over an HTTP/2 connection on port 443 that MacDPI's TLS tricks get past the
+  network. Minecraft's TCP rides the tunnel through a small TCP stack inside
+  MacDPI. MacDPI registers a free, anonymous WARP device for the Mac on first
+  run (no account or email; [Cloudflare's WARP terms](https://www.cloudflare.com/application/terms/)
+  apply). If WARP can't be reached, games connect directly as before.
 - **Other UDP is still not covered** — Minecraft *Bedrock*, Discord voice and
   most other game netcode run over UDP and need a VPN.
 

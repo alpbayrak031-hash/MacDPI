@@ -329,18 +329,26 @@ class Proxy:
                 self.stats["failed"] += 1
                 self.log.warn(f"{hs.host}:{hs.port} unreachable: no address")
                 return
-            up, _ip = await self._dial(ips[:self.ctx.max_ips], port, None)
+            via = "warp"
+            up, early = await self._via_warp(ips, port)
+            if up is not None:
+                # Inside WARP nothing on this network can read it: send as is.
+                await up.send(first)
+                if early:
+                    writer.write(early)
+            else:
+                via = "mc-split"
+                up, _ip = await self._dial(ips[:self.ctx.max_ips], port, None)
+                pos = mcproto.split_position(hs)
+                await up.send(first[:pos])
+                if self.ctx.delay:
+                    await asyncio.sleep(self.ctx.delay)
+                await up.send(first[pos:])
 
-            pos = mcproto.split_position(hs)
-            await up.send(first[:pos])
-            if self.ctx.delay:
-                await asyncio.sleep(self.ctx.delay)
-            await up.send(first[pos:])
-
-            self._record(hs.host, port, "mc-split")
-            if self.ctx.verbose:
+            self._record(hs.host, port, via)
+            if self.ctx.verbose or via == "warp":
                 self.log.info(f"minecraft {hs.host}:{port} "
-                              f"(state {hs.next_state}) via mc-split")
+                              f"(state {hs.next_state}) via {via}")
             relay_up, up = up, None                 # _relay owns it from here
             await self._relay(reader, writer, relay_up)
         except (asyncio.TimeoutError, ConnectionResetError, BrokenPipeError):
@@ -352,6 +360,43 @@ class Proxy:
             if up is not None:
                 up.close()
             _close(writer)
+
+    async def _via_warp(self, ips, port):
+        """A connection to the server through the WARP gateway, or (None, b"").
+
+        The gateway (udprelay.py) answers 503 straight away when WARP is not
+        reachable, so the caller's direct route costs no extra wait then.
+        """
+        gateway = getattr(self, "warp_gateway_port", None)
+        if not gateway:
+            return None, b""
+        for ip in [i for i in ips if ":" not in i][:2]:
+            up = None
+            try:
+                up = await Upstream.connect("127.0.0.1", gateway, 3)
+                await up.send(f"CONNECT {ip}:{port} HTTP/1.1\r\n"
+                              f"Host: {ip}:{port}\r\n\r\n".encode())
+                reply = b""
+                while b"\r\n\r\n" not in reply:
+                    chunk = await asyncio.wait_for(up.recv(4096), 25)
+                    if not chunk:
+                        raise ConnectionResetError("gateway closed")
+                    reply += chunk
+                head, _, early = reply.partition(b"\r\n\r\n")
+                status = head.split(b" ", 2)[1:2]
+                if status == [b"200"]:
+                    return up, early
+                up.close()
+                if status == [b"503"]:
+                    return None, b""             # WARP is down: go direct
+                line = head.split(b"\r\n")[0].decode(errors="replace")
+                self.log.debug(f"WARP could not reach {ip}:{port}: {line}")
+            except (OSError, asyncio.TimeoutError) as exc:
+                if up is not None:
+                    up.close()
+                self.log.debug(f"WARP gateway: {exc!r}")
+                return None, b""
+        return None, b""
 
     async def _open(self, host, port, first, tls_expected, http=False):
         """Connect upstream and send `first` using the best known strategy.

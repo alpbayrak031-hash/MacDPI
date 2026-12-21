@@ -323,12 +323,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     action: #selector(editExclusions), keyEquivalent: "")
                 excl.target = self
                 menu.addItem(excl)
-                let relay = NSMenuItem(title: "Play Roblox Through WARP",
+                let relay = NSMenuItem(title: "Play Games Through WARP",
                                        action: #selector(toggleRobloxRelay), keyEquivalent: "")
                 relay.target = self
                 relay.state = Installer.engineAgentHasRobloxRelay() ? .on : .off
-                relay.toolTip = "Carries Roblox's game connection through Cloudflare WARP, "
-                    + "for networks that cut the game right after joining."
+                relay.toolTip = "Carries Roblox and Minecraft game connections through "
+                    + "Cloudflare WARP, for networks that block or cut them."
                 menu.addItem(relay)
             }
 
@@ -528,8 +528,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         box.messageText = "Update the Cover All Apps rules?"
         box.informativeText = """
         This version of MacDPI has new firewall rules for Cover All Apps - for \
-        example, Roblox games now go through Cloudflare's free WARP service, so \
-        they work on networks that cut them after joining. Your Mac is still \
+        example, Roblox and Minecraft games now go through Cloudflare's free WARP \
+        service, so they work on networks that block or cut them. Your Mac is still \
         using the old rules. Loading the new ones needs your password once.
         """
         box.addButton(withTitle: "Update")
@@ -657,14 +657,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let on = Installer.engineAgentHasRobloxRelay()
         if !on {
             let box = NSAlert()
-            box.messageText = "Play Roblox through Cloudflare WARP?"
+            box.messageText = "Play games through Cloudflare WARP?"
             box.informativeText = """
-            On some networks Roblox joins a game and then loses the connection \
-            ("Lost connection to the game server"), because a filter recognises the \
-            game's traffic and cuts it. This carries Roblox's game traffic, and \
-            only that, through Cloudflare's free WARP service, inside an encrypted \
-            connection MacDPI gets past the network. Everything else on your Mac \
-            is unaffected. You can turn it off here at any time.
+            Some networks block games or cut them right after joining - Roblox \
+            says "Lost connection to the game server", Minecraft servers time out. \
+            This carries Roblox and Minecraft game connections (servers included), \
+            and only those, through Cloudflare's free WARP service, inside an \
+            encrypted connection MacDPI gets past the network. Everything else on \
+            your Mac is unaffected. You can turn it off here at any time.
 
             MacDPI uses a free, anonymous WARP device it registered for this Mac \
             (no account or email), under Cloudflare's WARP terms: \
@@ -688,7 +688,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let reply = Control.call(["cmd": "pf_ruleset"], timeout: 5),
               let ruleset = reply["ruleset"] as? String, !ruleset.isEmpty,
               Transparent.reloadRules(ruleset: ruleset,
-                  reason: "MacDPI needs your password to send Roblox games through WARP.")
+                  reason: "MacDPI needs your password to send games through WARP.")
         else {
             // Password cancelled (or no rules): put the engine back as it was.
             Installer.setRobloxWanted(!enable)
@@ -722,8 +722,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         misbehaves you can exclude it, or turn this off again. Private and local \
         addresses are never touched.
 
-        Roblox games are carried through Cloudflare's free WARP service too, so \
-        they work on networks that cut them right after joining.
+        Roblox and Minecraft games (servers included) are carried through \
+        Cloudflare's free WARP service too, so they work on networks that block \
+        or cut them.
         """
         intro.addButton(withTitle: "Continue")
         intro.addButton(withTitle: "Cancel")
@@ -930,7 +931,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
           •  ask for your password once, to change the system proxy setting
           •  register a free, anonymous Cloudflare WARP device for this Mac \
         (no account or email; Cloudflare's WARP terms apply), used only for \
-        Roblox games when Cover All Apps is on
+        Roblox and Minecraft games when Cover All Apps is on
 
         You can undo all of it later from the menu bar.
         """

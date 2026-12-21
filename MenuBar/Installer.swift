@@ -32,7 +32,7 @@ enum Installer {
         return args
     }
 
-    /// Roblox games go through WARP whenever Cover All Apps is on, unless the
+    /// Games go through WARP whenever Cover All Apps is on, unless the
     /// user switched that off in the menu.
     static var robloxWanted: Bool {
         !UserDefaults.standard.bool(forKey: "macdpi.roblox.off")
@@ -97,7 +97,7 @@ enum Installer {
         return args?.contains("--transparent") ?? false
     }
 
-    /// Whether the installed engine agent carries Roblox games through WARP.
+    /// Whether the installed engine agent carries games through WARP.
     static func engineAgentHasRobloxRelay() -> Bool {
         let args = job(LaunchAgent.engineLabel)?["ProgramArguments"] as? [String]
         return args?.contains("--roblox-relay") ?? false

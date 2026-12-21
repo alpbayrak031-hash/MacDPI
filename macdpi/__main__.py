@@ -128,7 +128,8 @@ async def serve(ctx, log):
         for attempt in range(20):
             try:
                 roblox_relay = RobloxRelay(ctx.roblox_relay_port, log,
-                                           proxy_port=ctx.port).start()
+                                           proxy_port=ctx.port,
+                                           gateway_port=ctx.warp_gateway_port).start()
                 break
             except OSError as exc:
                 roblox_relay = None
@@ -139,6 +140,10 @@ async def serve(ctx, log):
                     await asyncio.sleep(0.5)
         tproxy_checks.append(("roblox-relay", roblox_relay))
         if roblox_relay is not None:
+            # Minecraft connections go through WARP too, via the relay's gateway.
+            prox.warp_gateway_port = ctx.warp_gateway_port
+            tproxy_checks.append(("warp-gateway", roblox_relay.gateway))
+            log.info(f"WARP gateway for Minecraft on 127.0.0.1:{ctx.warp_gateway_port}")
             log.info(f"Roblox relay on 127.0.0.1:{ctx.roblox_relay_port} (udp, through WARP)")
 
     # The Minecraft route listener is NOT started here. It runs in its own
